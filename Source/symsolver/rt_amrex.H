@@ -482,6 +482,13 @@ inline Field halo(const Field& X, const Mesh& M)
 template<class T, if_num<T> = 0> T halo(T x, const Mesh&) { return x; }
 /// X with at least n valid ghost layers (halo-exchanged when too thin).
 inline Field need(const Field& X, int n, const Mesh& M) { return X.ngv >= n ? X : halo(X, M); }
+/// `need` for a field derived from the state (reconstruction variables, gradients, limiter factors).  On an AMR level (M.fill) its ghosts must have been computed: the fill interpolates the coarser level's state or aux, chosen by the row count, and a derived field may have as many rows as the state.
+inline Field need_derived(const Field& X, int n, const Mesh& M)
+{
+    AMREX_ALWAYS_ASSERT_WITH_MESSAGE(!M.fill || X.ngv >= n,
+        "AMR: a derived field without valid ghost layers (its state or aux lost its halo)");
+    return need(X, n, M);
+}
 
 // ── reductions (valid region, all ranks; NaN propagates) ────────────────────
 /// Min or max over the valid region of all rows and ranks (ParReduce); a NaN anywhere gives NaN.
@@ -1143,7 +1150,7 @@ inline Field gradient_shore(const Field& W_, const Field& Wg, int er, int dr, Re
                            const Mesh& M)
 {
     BL_PROFILE("zs::gradient");
-    const Field W = need(W_, M.R, M);
+    const Field W = need_derived(W_, M.R, M);
     Field G = cells_of(M, D*W.nq);
     const int gr = std::max(0, std::min(W.ngv, Wg.ngv) - M.R);
     G.ngv = gr;
@@ -1192,7 +1199,7 @@ inline Field limiter_factors(Limiter L, const Rows R, const Field& W_, const Fie
                              Real eps = 0.0)
 {
     BL_PROFILE("zs::limiter_factors");
-    const Field W = need(W_, 1, M);
+    const Field W = need_derived(W_, 1, M);
     Field phi = cells_of(M, W.nq);
     const int gr = std::max(0, std::min({W.ngv - 1, G.ngv, Wg.ngv}));
     phi.ngv = gr;
@@ -1283,7 +1290,7 @@ std::tuple<Field, Field> extrapolate(const Field& W_, const Field& G_, const P& 
                                      const Mesh& M)
 {
     BL_PROFILE("zs::extrapolate");
-    const Field W = need(W_, 1, M), G = need(G_, 1, M);
+    const Field W = need_derived(W_, 1, M), G = need_derived(G_, 1, M);
     Field L = faces_of(M, W.nq), R = faces_of(M, W.nq);
     const Geo g = M.g;
     auto w = W[0].const_arrays();
@@ -1291,7 +1298,7 @@ std::tuple<Field, Field> extrapolate(const Field& W_, const Field& G_, const P& 
     Src phi;
     Field keep;                         // phi's storage lives through the launches
     if constexpr (std::is_arithmetic_v<P>) phi = src(phi_, 0);
-    else { keep = need(Field(phi_), 1, M); phi = src(keep, 0); }
+    else { keep = need_derived(Field(phi_), 1, M); phi = src(keep, 0); }
     for (int d = 0; d < D; ++d)
     {
         auto l = L[d].arrays();
@@ -1324,7 +1331,8 @@ Field front_cells(const Field& Q, const Field& G, const P& phi_, const std::tupl
     const Rows R = rows_of(rows);
     const int dr = R.r[0], wr = R.r[1];
     Field out = like(Q, 1);
-    out.ngv = 0;
+    const int gr = std::max(0, std::min({Q.ngv, G.ngv, ngv_of(phi_)}));
+    out.ngv = gr;                       // also in the ghosts, as gradient and the limiters
     const Geo g = M.g;
     Src phi;
     Field keep;                         // phi's storage lives through the launch
@@ -1333,10 +1341,11 @@ Field front_cells(const Field& Q, const Field& G, const P& phi_, const std::tupl
     auto o = out[0].arrays();
     auto q = Q[0].const_arrays();
     auto gg = G[0].const_arrays();
-    amrex::ParallelFor(out[0], IV(0),
+    amrex::ParallelFor(out[0], IV(gr),
         [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
     {
         ZS_CELL;
+        if (!inside(g, c)) { o[bx](c, 0) = 0.0; return; }
         const Real h = q[bx](c, dr);
         Real low = h;                   // the face centres: +- dx/2 along each axis
         for (int a = 0; a < D; ++a)
@@ -2292,7 +2301,7 @@ Field cell_gradients(G ghost, const Field& X_, const Field& A, const P& p, T tim
         if (!inside(g, c)) return;
         for (int e = 0; e < D; ++e) o[bx](c, D*n + e) = lsq(g, x[bx], xg[bx], true, c, n, g.gmon[e], -1);
     });
-    return need(Gc, 1, M);
+    return need_derived(Gc, 1, M);
 }
 
 /// The rest of the face flux n.A.grad_f beyond tpfa_cells (2-D, 3-D; no logging): grad_f = the mean of the two cells' LSQ gradients (the derivative-aux fit, ghosts sampled), whose normal part the two-point difference replaces, so on a Cartesian face only its tangential part enters.

@@ -323,13 +323,15 @@ struct Amr : public amrex::AmrCore
         return out;
     }
 
-    /// Every level's halo and aux at the current state.
+    /// Every level's halo and aux at the current state.  The aux takes its halo too: a field computed from Q and A has the ghost layers valid that both have, and the second-order reconstruction computes its gradients and limiters in the ghosts (need_derived).
     void refresh()
     {
         for (int l = 0; l <= finest_level; ++l)
         {
             Q[l].ngv = 0;
             Q[l] = halo(Q[l], *mesh[l]);
+            A[l].ngv = 0;
+            A[l] = halo(A[l], *mesh[l]);
             A[l] = std::get<0>(initial_aux(Q[l], A[l], p, std::cref(*mesh[l]), 0L));
         }
     }
