@@ -174,6 +174,10 @@ class AmrexDriver(param.Parameterized):
         """True when AMR is configured."""
         return self.amr is not None
 
+    def _solver_inputs(self):
+        """Further `inputs` lines of the linear solver."""
+        return ""
+
     # ── build ──────────────────────────────────────────────────────────────
     def build(self, nsm, dimension, classes=None):
         """Print the solver, write the build tree and make it, cached by a hash of the sources.
@@ -294,10 +298,13 @@ class AmrexDriver(param.Parameterized):
                 amr += f"zs.precice_overlap = {int(c['overlap'])}\n"
         # boxes per rank: CPU ~8 (load balance across wet / dry / wall cells),
         # GPU `_gpu_boxes` (hyperbolic 1: one launch covers all boxes)
-        per = self._gpu_boxes if self.gpu else 8
+        per = (1 if self.linear_solver == LinearSolver.screened
+               else self._gpu_boxes if self.gpu else 8)
         # box side from the cell count, so an elongated domain still gets ~per boxes per rank
         mgs = self.max_grid_size or max(16, int(np.ceil(
             (np.prod(n) / (per * self.ranks)) ** (1.0 / dim) - 1e-9)))
+        if self.linear_solver == LinearSolver.screened and self.max_grid_size is None:
+            mgs = -(-mgs // 64) * 64        # boxes the multigrid can coarsen
         f = lambda v: " ".join(repr(float(x)) for x in v)                  # noqa: E731
         ckpt = None if self.checkpoint is None else Path(self.checkpoint).resolve()
         if ckpt is not None:
@@ -312,7 +319,7 @@ class AmrexDriver(param.Parameterized):
             f"zs.time_start = {float(self.time_start)!r}\n"
             + ("" if restart is None else "zs.restart = restart\n")
             + ("" if ckpt is None else f"zs.checkpoint = {ckpt}\n")
-            + f"zs.linsolve = {self.linear_solver}\n"
+            + f"zs.linsolve = {self.linear_solver}\n" + self._solver_inputs() +
             "amrex.the_arena_init_size = 1073741824\namrex.verbose = 0\n"
             "tiny_profiler.device_synchronize_around_region = 1\n" + amr)
         launch = (f"mpirun --oversubscribe --bind-to none -n {self.ranks} "
@@ -408,6 +415,29 @@ class SymbolicChorinSolverAmrex(AmrexDriver, CxxChorinBackend):
         Chorin 1968, https://doi.org/10.1090/S0025-5718-1968-0242392-2
     """
     _gpu_boxes = 4          # hypre on 2 / 4 GPUs, L2P: 571 -> 445 / 392 ms per step
+    linear_solver = OptionParam(
+        LinearSolver, default=LinearSolver.hypre,
+        members=[*_AMREX_SOLVERS, LinearSolver.screened], doc=(
+            "As `AmrexDriver`; 'screened' = flexible GMRES preconditioned by multigrid V-cycles on the "
+            "pressure modes' screened-Poisson problems (`zoomy_core.symsolver.screened`)."))
+
+    def _prepare(self, mesh, model):
+        """As `CxxChorinBackend._prepare`; 'screened': the pressure block's `Screening`."""
+        self._precond_row, self._screened_inputs = None, ""
+        if self.linear_solver == LinearSolver.screened:
+            from zoomy_core.symsolver.screened import screening, side_tags
+            scr = screening(model[1])
+            self._precond_row, dim = scr.depth, int(mesh.dimension)
+            row = lambda v: " ".join(repr(float(x)) for x in np.ravel(v))  # noqa: E731
+            hold = [int(bool(t & scr.dirichlet)) for t in side_tags(mesh, dim)]
+            self._screened_inputs = (
+                f"zs.screened_T = {row(scr.T)}\nzs.screened_TiSi = {row(scr.TiSi)}\n"
+                f"zs.screened_lam = {row(scr.lam)}\n"
+                f"zs.screened_dirichlet = {' '.join(map(str, hold))}\n")
+        return super()._prepare(mesh, model)
+
+    def _solver_inputs(self):
+        return self._screened_inputs
 
 
 # ── the grid ────────────────────────────────────────────────────────────────
