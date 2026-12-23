@@ -6,6 +6,7 @@
 #include <AMReX.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_GMRES.H>
+#include <AMReX_MultiFabUtil.H>
 #include <AMReX_iMultiFab.H>
 #include <AMReX_ParmParse.H>
 #include <AMReX_MultiFab.H>
@@ -1690,6 +1691,538 @@ inline void LinOp::blocks()
     });
 }
 
+/// The pressure block's preconditioner (zoomy_core.symsolver.screened): one multigrid V-cycle on
+/// its modes z (l = T z), -lap z + B0 z + Bx z_x + By z_y = TiSi r / (s h): on a flat bed B0 is
+/// diag(lam) / h^2, one screened Poisson problem per mode; the slope terms couple them per cell.
+/// B from the operator's action on constants and linear functions.  Single precision, damped
+/// cell-block Jacobi on the LSQ's nine-point -lap; the coarse levels on one box.
+/// Ref: Trottenberg, Oosterlee, Schueller 2001, Multigrid
+struct ScreenedPC
+{
+    static constexpr int MP = 4;                // modes at most
+    static constexpr int SMOOTH = 2, BOTTOM = 16, GATHER_CELLS = 70000;
+    using FF = amrex::fMultiFab;
+    struct Level
+    {
+        amrex::BoxArray ba;
+        amrex::DistributionMapping dm;
+        Geo g{};
+        IV ratio{1};                            // to the next coarser level
+        amrex::Periodicity per;
+        bool fill = true;                       // neighbours to fetch (else one box, no periodic side)
+        FF u, v, f, B, Di;                      // B: B0, Bx, By (n x n each); Di: (omega diag^-1)
+        FF fr, er;                              // restricted f / coarse u, where the coarse grid is gathered
+        amrex::MultiFab c;                      // B in double precision, while it is built
+    };
+    int n = 0;
+    amrex::GpuArray<Real, MAXR*MAXR> T{}, TiSi{};
+    amrex::Vector<Real> lam;
+    amrex::BoxArray ba;
+    amrex::DistributionMapping dm;
+    std::vector<Level> lev;
+    amrex::MultiFab ih;                         // 1 / (s h)
+    amrex::GpuArray<int, 6> hold{};
+    Real gc = 0.0;                              // the cross weight g / c of the operator's -lap
+
+    /// The index q moved to the inner cell of a non-periodic side it crosses, and the sign there.
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    static float inside(IV& q, const Geo& g, const amrex::GpuArray<int, 6>& hd) noexcept
+    {
+        float s = 1.f;
+        for (int d = 0; d < D; ++d)
+        {
+            if (g.per[d]) continue;
+            if (q[d] < g.lo[d]) { q[d] = g.lo[d]; if (hd[2*d]) s = -s; }
+            if (q[d] > g.hi[d]) { q[d] = g.hi[d]; if (hd[2*d + 1]) s = -s; }
+        }
+        return s;
+    }
+
+    /// The grid hierarchy of n modes on M.
+    void define(const Mesh& M, int n_)
+    {
+        n = n_; ba = M.ba; dm = M.dm;
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(D == 2 && n <= MP && n <= MAXR, "zs.linsolve = screened: 2-D, at most 4 pressure modes");
+        amrex::ParmParse pp("zs");
+        amrex::Vector<Real> t, ts;
+        amrex::Vector<int> hd;
+        pp.getarr("screened_T", t); pp.getarr("screened_TiSi", ts);
+        pp.getarr("screened_lam", lam); pp.getarr("screened_dirichlet", hd);
+        AMREX_ALWAYS_ASSERT(int(lam.size()) == n && int(t.size()) == n*n && int(ts.size()) == n*n && int(hd.size()) == 2*D);
+        for (int e = 0; e < n*n; ++e) { T[e] = t[e]; TiSi[e] = ts[e]; }
+        for (int s = 0; s < 2*D; ++s) hold[s] = hd[s];
+        ih.define(ba, dm, 1, 0);
+        Level L;
+        L.ba = ba; L.dm = dm; L.g = M.g; L.per = M.geom.periodicity();
+        while (true)
+        {
+            IV len, r(1);
+            for (int d = 0; d < D; ++d) len[d] = L.g.hi[d] - L.g.lo[d] + 1;
+            const amrex::Long cells = AMREX_D_TERM(amrex::Long(len[0]), *len[1], *len[2]);
+            if (cells > 256)
+                for (int d = 0; d < D; ++d)
+                {
+                    IV rd(1);
+                    rd[d] = 2;
+                    if (len[d] % 2 == 0 && len[d] >= 4 && L.g.lo[d] == 0 && L.ba.coarsenable(rd)) r[d] = 2;
+                }
+            L.ratio = r;
+            const bool last = r == IV(1);
+            Level C;
+            if (!last)
+            {
+                C.ba = L.ba; C.ba.coarsen(r); C.dm = L.dm; C.g = L.g;
+                amrex::Box dom;
+                IV plen(0);
+                for (int d = 0; d < D; ++d)
+                {
+                    C.g.hi[d] = len[d]/r[d] - 1; C.g.dx[d] = L.g.dx[d]*r[d];
+                    if (C.g.per[d]) plen[d] = len[d]/r[d];
+                }
+                C.per = amrex::Periodicity(plen);
+                if (cells/4 <= GATHER_CELLS && C.ba.size() > 1)
+                {
+                    L.fr.define(C.ba, C.dm, n, 0);
+                    L.er.define(C.ba, C.dm, n, 1);
+                    C.ba = amrex::BoxArray(C.ba.minimalBox());
+                    C.dm = amrex::DistributionMapping(amrex::Vector<int>{0});
+                }
+            }
+            L.fill = L.ba.size() > 1 || L.per.isAnyPeriodic();
+            for (FF* a : {&L.u, &L.v}) { a->define(L.ba, L.dm, n, 1); a->setVal(0.f); }
+            L.f.define(L.ba, L.dm, n, 0); L.Di.define(L.ba, L.dm, n*n, 0); L.B.define(L.ba, L.dm, 3*n*n, 0);
+            lev.push_back(std::move(L));
+            if (last) break;
+            L = std::move(C);
+        }
+    }
+
+    /// The operator's response to the pressures col_p phi, phi = 1, x, y, x^2 / 2 (kind 0 .. 3), x and y from the domain's centre.
+    Field probe(const std::function<Field(Field)>& op, const Mesh& M,
+                const amrex::GpuArray<Real, MP>& col, int kind) const
+    {
+        Field E = cells_of(M, n);
+        E[0].setVal(0.0);
+        auto ea = E[0].arrays();
+        const Geo g = lev[0].g;
+        const int nn = n;
+        amrex::ParallelFor(E[0], IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        {
+            ZS_CELL;
+            const Real x = (c[0] - 0.5*(g.lo[0] + g.hi[0]))*g.dx[0];
+            const Real y = (c[D-1] - 0.5*(g.lo[D-1] + g.hi[D-1]))*g.dx[D-1];
+            const Real v = kind == 0 ? 1.0 : kind == 1 ? x : kind == 2 ? y : 0.5*x*x;
+            for (int p = 0; p < nn; ++p) ea[bx](c, p) = col[p]*v;
+        });
+        amrex::Gpu::streamSynchronize();
+        E.ngv = 0;
+        return op(E);
+    }
+
+    /// The coefficients of the operator op at the depth h.
+    void update(const std::function<Field(Field)>& op, const Mesh& M, const Field& h)
+    {
+        BL_PROFILE("zs::ScreenedPC::update");
+        const Geo g = lev[0].g;
+        const int nn = n;
+        const auto TS = TiSi;
+        // S = (T TiSi)^-1: its largest entry, for the operator's scale s
+        std::vector<Real> Si(n*n, 0.0), St(n*n);
+        for (int p = 0; p < n; ++p) for (int q = 0; q < n; ++q) for (int m = 0; m < n; ++m)
+            Si[p*n + q] += T[p*n + m]*TiSi[m*n + q];
+        invert(Si, St);
+        int P = 0, Q = 0;
+        for (int p = 0; p < n; ++p) for (int q = 0; q < n; ++q)
+            if (std::abs(St[p*n + q]) > std::abs(St[P*n + Q])) { P = p; Q = q; }
+        IV a(0), b(0);                          // cells whose stencils stay off the sides
+        for (int d = 0; d < D; ++d)
+        {
+            const int m = std::min(3, (g.hi[d] - g.lo[d])/2);
+            a[d] = g.lo[d] + m; b[d] = g.hi[d] - m;
+        }
+        // s = dt / rho, from the second derivative of x^2 / 2
+        amrex::GpuArray<Real, MP> unit{};
+        unit[Q] = 1.0;
+        const Field y0 = probe(op, M, unit, 0), y1 = probe(op, M, unit, 1), y3 = probe(op, M, unit, 3);
+        auto ha = h[0].const_arrays();
+        auto a0 = y0[0].const_arrays(), a1 = y1[0].const_arrays(), a3 = y3[0].const_arrays();
+        auto red = amrex::ParReduce(amrex::TypeList<amrex::ReduceOpSum, amrex::ReduceOpSum>{},
+            amrex::TypeList<Real, Real>{}, y3[0], IV(0),
+            [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept -> amrex::GpuTuple<Real, Real>
+        {
+            ZS_CELL;
+            for (int d = 0; d < D; ++d) if (c[d] < a[d] || c[d] > b[d]) return {0.0, 0.0};
+            const Real x = (c[0] - 0.5*(g.lo[0] + g.hi[0]))*g.dx[0];
+            const Real z0 = a0[bx](c, P), z1 = a1[bx](c, P) - x*z0;
+            return {-(a3[bx](c, P) - 0.5*x*x*z0 - x*z1), ha[bx](c, 0)};
+        });
+        Real sum[2] = {amrex::get<0>(red), amrex::get<1>(red)};
+        amrex::ParallelDescriptor::ReduceRealSum(sum, 2);
+        const Real s = sum[0]/(sum[1]*St[P*n + Q]);
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(std::isfinite(s) && s != 0.0, "zs.linsolve = screened: no scale of the pressure operator");
+        auto hi = ih.arrays();
+        amrex::ParallelFor(ih, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        { ZS_CELL; hi[bx](c, 0) = 1.0/(s*amrex::max(ha[bx](c, 0), Real(1e-6))); });
+        // B, columns q
+        for (auto& L : lev) L.c.define(L.ba, L.dm, 3*n*n, 0);
+        for (int q = 0; q < n; ++q)
+        {
+            amrex::GpuArray<Real, MP> col{};
+            for (int p = 0; p < n; ++p) col[p] = T[p*n + q];
+            const Field f0 = probe(op, M, col, 0), f1 = probe(op, M, col, 1), f2 = probe(op, M, col, 2);
+            auto p0 = f0[0].const_arrays(), p1 = f1[0].const_arrays(), p2 = f2[0].const_arrays();
+            auto B = lev[0].c.arrays();
+            auto hc = ih.const_arrays();
+            amrex::ParallelFor(lev[0].c, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+            {
+                ZS_CELL;
+                IV m = c;
+                for (int d = 0; d < D; ++d) m[d] = amrex::max(a[d], amrex::min(b[d], m[d]));
+                const Real x = (m[0] - 0.5*(g.lo[0] + g.hi[0]))*g.dx[0];
+                const Real y = (m[D-1] - 0.5*(g.lo[D-1] + g.hi[D-1]))*g.dx[D-1];
+                for (int p = 0; p < nn; ++p)
+                {
+                    Real v0 = 0.0, v1 = 0.0, v2 = 0.0;
+                    for (int r = 0; r < nn; ++r)
+                    {
+                        const Real t = TS[p*nn + r]*hc[bx](m, 0), w = p0[bx](m, r);
+                        v0 += t*w; v1 += t*(p1[bx](m, r) - x*w); v2 += t*(p2[bx](m, r) - y*w);
+                    }
+                    const int e = p*nn + q;
+                    B[bx](c, e) = v0; B[bx](c, nn*nn + e) = v1; B[bx](c, 2*nn*nn + e) = v2;
+                }
+            });
+            amrex::Gpu::streamSynchronize();
+        }
+        for (std::size_t l = 0; l < lev.size(); ++l)
+        {
+            coefficients(lev[l]);
+            if (l + 1 < lev.size()) average(lev[l], lev[l+1]);
+            lev[l].c.clear();
+        }
+    }
+
+    /// The inverse of the n x n host matrix A (Gauss-Jordan).
+    void invert(std::vector<Real> A, std::vector<Real>& X) const
+    {
+        for (int p = 0; p < n; ++p) for (int q = 0; q < n; ++q) X[p*n + q] = p == q;
+        for (int m = 0; m < n; ++m)
+        {
+            int w = m;
+            for (int p = m + 1; p < n; ++p) if (std::abs(A[p*n + m]) > std::abs(A[w*n + m])) w = p;
+            for (int q = 0; q < n; ++q) { std::swap(A[m*n + q], A[w*n + q]); std::swap(X[m*n + q], X[w*n + q]); }
+            const Real d = A[m*n + m];
+            for (int q = 0; q < n; ++q) { A[m*n + q] /= d; X[m*n + q] /= d; }
+            for (int p = 0; p < n; ++p)
+            {
+                if (p == m) continue;
+                const Real t = A[p*n + m];
+                for (int q = 0; q < n; ++q) { A[p*n + q] -= t*A[m*n + q]; X[p*n + q] -= t*X[m*n + q]; }
+            }
+        }
+    }
+
+    /// The level's B and (omega diag^-1) in single precision; a cell whose diagonal block is not positive (its leading pivots) keeps the sizes of its diagonal only.
+    void coefficients(Level& L)
+    {
+        auto cc = L.c.const_arrays();
+        auto B = L.B.arrays();
+        auto Di = L.Di.arrays();
+        const Geo g = L.g;
+        const auto hd = hold;
+        const int nn = n;
+        const Real gq = gc;
+        amrex::ParallelFor(L.Di, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        {
+            ZS_CELL;
+            const Real cx = 1.0/(g.dx[0]*g.dx[0]), cy = 1.0/(g.dx[D-1]*g.dx[D-1]), gm = gq*0.5*(cx + cy);
+            Real dd[D];
+            for (int d = 0; d < D; ++d)
+            {
+                dd[d] = 2.0;
+                if (g.per[d]) continue;
+                if (c[d] == g.lo[d]) dd[d] += hd[2*d] ? 1.0 : -1.0;
+                if (c[d] == g.hi[d]) dd[d] += hd[2*d + 1] ? 1.0 : -1.0;
+            }
+            const Real lap = cx*dd[0] + cy*dd[D-1] - gm*dd[0]*dd[D-1];
+            Real A[MP][MP], X[MP][MP], z[MP][MP];
+            bool ok = true;
+            for (int p = 0; p < nn; ++p) for (int q = 0; q < nn; ++q)
+            {
+                z[p][q] = cc[bx](c, p*nn + q);
+                ok = ok && std::isfinite(z[p][q]);
+            }
+            for (int tries = 0; tries < 2; ++tries)
+            {
+                for (int p = 0; p < nn; ++p) for (int q = 0; q < nn; ++q)
+                {
+                    if (!ok) z[p][q] = p == q && std::isfinite(z[p][q]) ? std::abs(z[p][q]) : 0.0;
+                    A[p][q] = z[p][q] + (p == q ? lap : 0.0);
+                    X[p][q] = p == q ? 1.0 : 0.0;
+                }
+                bool pos = true;
+                for (int m = 0; m < nn; ++m)
+                {
+                    const Real dm_ = A[m][m];
+                    if (!(dm_ > 0.1*lap)) { pos = false; break; }
+                    for (int q = 0; q < nn; ++q) { A[m][q] /= dm_; X[m][q] /= dm_; }
+                    for (int p = 0; p < nn; ++p)
+                    {
+                        if (p == m) continue;
+                        const Real t = A[p][m];
+                        for (int q = 0; q < nn; ++q) { A[p][q] -= t*A[m][q]; X[p][q] -= t*X[m][q]; }
+                    }
+                }
+                if (ok && pos) break;
+                if (!ok) break;
+                ok = false;
+            }
+            for (int p = 0; p < nn; ++p) for (int q = 0; q < nn; ++q)
+            {
+                const int e = p*nn + q;
+                Di[bx](c, e) = float(0.8*X[p][q]);
+                B[bx](c, e) = float(z[p][q]);
+                B[bx](c, nn*nn + e) = ok ? float(0.5*cc[bx](c, nn*nn + e)/g.dx[0]) : 0.f;
+                B[bx](c, 2*nn*nn + e) = ok ? float(0.5*cc[bx](c, 2*nn*nn + e)/g.dx[D-1]) : 0.f;
+            }
+        });
+        amrex::Gpu::streamSynchronize();
+    }
+
+    /// C.c = the cell averages of F.c.
+    void average(const Level& F, Level& C)
+    {
+        amrex::BoxArray cb = F.ba;
+        cb.coarsen(F.ratio);
+        amrex::MultiFab t;
+        const bool gathered = F.er.ok();
+        if (gathered) t.define(cb, F.dm, 3*n*n, 0);
+        amrex::average_down(F.c, gathered ? t : C.c, 0, 3*n*n, F.ratio);
+        if (gathered) C.c.ParallelCopy(t);
+    }
+
+    /// (f - L u)_p of the level at cell c, into r.
+    template<class U, class Fa, class Ba>
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    static void residual(float* r, const IV& c, const U& u, const Fa& f, const Ba& B, int n, const Geo& g,
+                         const amrex::GpuArray<int, 6>& hd, float cx, float cy, float gm) noexcept
+    {
+        float v[3][3][MP];
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
+        {
+            IV q = c;
+            q[0] += dx; q[D-1] += dy;
+            const float s = inside(q, g, hd);
+            for (int p = 0; p < n; ++p) v[dy+1][dx+1][p] = s*u(q, p);
+        }
+        for (int p = 0; p < n; ++p)
+        {
+            auto dxx = [&](int m) { return 2.f*v[m][1][p] - v[m][0][p] - v[m][2][p]; };
+            const float x0 = dxx(1);
+            const float y0 = 2.f*v[1][1][p] - v[0][1][p] - v[2][1][p];
+            float t = f(c, p) - (cx*x0 + cy*y0 - gm*(2.f*x0 - dxx(0) - dxx(2)));
+            for (int q = 0; q < n; ++q)
+            {
+                const int e = p*n + q;
+                t -= B(c, e)*v[1][1][q] + B(c, n*n + e)*(v[1][2][q] - v[1][0][q])
+                     + B(c, 2*n*n + e)*(v[2][1][q] - v[0][1][q]);
+            }
+            r[p] = t;
+        }
+    }
+    static void weights(const Level& L, Real gc, float& cx, float& cy, float& gm)
+    {
+        const Real x = 1.0/(L.g.dx[0]*L.g.dx[0]), y = 1.0/(L.g.dx[D-1]*L.g.dx[D-1]);
+        cx = float(x); cy = float(y); gm = float(gc*0.5*(x + y));
+    }
+
+    /// out = in + Di (f - L in), one damped cell-block Jacobi sweep.
+    void sweep(Level& L, FF& out, FF& in) const
+    {
+        if (L.fill) in.FillBoundary(L.per);
+        auto o = out.arrays();
+        auto a = in.const_arrays();
+        auto f = L.f.const_arrays(), B = L.B.const_arrays(), Di = L.Di.const_arrays();
+        const Geo g = L.g;
+        const auto hd = hold;
+        const int nn = n;
+        float cx, cy, gm;
+        weights(L, gc, cx, cy, gm);
+        amrex::ParallelFor(out, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        {
+            ZS_CELL;
+            float r[MP];
+            residual(r, c, a[bx], f[bx], B[bx], nn, g, hd, cx, cy, gm);
+            for (int p = 0; p < nn; ++p)
+            {
+                float t = a[bx](c, p);
+                for (int q = 0; q < nn; ++q) t += Di[bx](c, p*nn + q)*r[q];
+                o[bx](c, p) = t;
+            }
+        });
+    }
+    /// out = Di f, the first sweep from 0.
+    void first(Level& L, FF& out) const
+    {
+        auto o = out.arrays();
+        auto f = L.f.const_arrays(), Di = L.Di.const_arrays();
+        const int nn = n;
+        amrex::ParallelFor(out, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        {
+            ZS_CELL;
+            for (int p = 0; p < nn; ++p)
+            {
+                float t = 0.f;
+                for (int q = 0; q < nn; ++q) t += Di[bx](c, p*nn + q)*f[bx](c, q);
+                o[bx](c, p) = t;
+            }
+        });
+    }
+    /// C.f = the averaged residual of L.u.
+    void restrict(Level& L, Level& C) const
+    {
+        const bool gathered = L.er.ok();
+        if (L.fill) L.u.FillBoundary(L.per);
+        FF& dst = gathered ? L.fr : C.f;
+        auto o = dst.arrays();
+        auto a = L.u.const_arrays();
+        auto f = L.f.const_arrays(), B = L.B.const_arrays();
+        const Geo g = L.g;
+        const IV rt = L.ratio;
+        const auto hd = hold;
+        const int nn = n;
+        float cx, cy, gm;
+        weights(L, gc, cx, cy, gm);
+        amrex::ParallelFor(dst, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        {
+            ZS_CELL;
+            float t[MP] = {};
+            for (int ky = 0; ky < rt[D-1]; ++ky) for (int kx = 0; kx < rt[0]; ++kx)
+            {
+                IV q = c*rt;
+                q[0] += kx; q[D-1] += ky;
+                float r[MP];
+                residual(r, q, a[bx], f[bx], B[bx], nn, g, hd, cx, cy, gm);
+                for (int p = 0; p < nn; ++p) t[p] += r[p];
+            }
+            const float w = 1.f/float(rt[0]*rt[D-1]);
+            for (int p = 0; p < nn; ++p) o[bx](c, p) = w*t[p];
+        });
+        if (gathered) C.f.ParallelCopy(L.fr);
+    }
+    /// L.u += the bilinear interpolant of C.u.
+    void prolong(Level& L, Level& C) const
+    {
+        const bool gathered = L.er.ok();
+        if (gathered) L.er.ParallelCopy(C.u, 0, 0, n, IV(0), IV(1), C.per);
+        else if (C.fill) C.u.FillBoundary(C.per);
+        auto o = L.u.arrays();
+        auto e = (gathered ? L.er : C.u).const_arrays();
+        const Geo g = C.g;
+        const IV rt = L.ratio;
+        const auto hd = hold;
+        const int nn = n;
+        amrex::ParallelFor(L.u, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        {
+            ZS_CELL;
+            const IV m = amrex::coarsen(c, rt);
+            const int sx = c[0] % 2 ? 1 : -1, sy = c[D-1] % 2 ? 1 : -1;
+            for (int ky = 0; ky < rt[D-1]; ++ky) for (int kx = 0; kx < rt[0]; ++kx)
+            {
+                IV q = m;
+                q[0] += kx*sx; q[D-1] += ky*sy;
+                const float w = (rt[0] == 1 ? 1.f : kx ? 0.25f : 0.75f)*(rt[D-1] == 1 ? 1.f : ky ? 0.25f : 0.75f);
+                const float s = w*inside(q, g, hd);
+                for (int p = 0; p < nn; ++p) o[bx](c, p) += s*e[bx](q, p);
+            }
+        });
+    }
+
+    /// The cross weight of op (cross_weight of zoomy_core.symsolver.screened), from its response to a unit pressure in the deepest interior cell.
+    void cross(const std::function<Field(Field)>& op_, const Mesh& M, const Field& h)
+    {
+        const Geo g = M.g;
+        IV m = h[0].maxIndex(0);
+        for (int d = 0; d < D; ++d) m[d] = std::max(g.lo[d] + 1, std::min(g.hi[d] - 1, m[d]));
+        Field E = cells_of(M, n);
+        E[0].setVal(0.0);
+        auto ea = E[0].arrays();
+        amrex::ParallelFor(E[0], IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        { ZS_CELL; if (c == m) ea[bx](c, 0) = 1.0; });
+        amrex::Gpu::streamSynchronize();
+        E.ngv = 0;
+        const Field y = op_(E);
+        auto ya = y[0].const_arrays();
+        auto r = amrex::ParReduce(amrex::TypeList<amrex::ReduceOpSum, amrex::ReduceOpSum>{},
+            amrex::TypeList<Real, Real>{}, y[0], IV(0),
+            [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept -> amrex::GpuTuple<Real, Real>
+        {
+            ZS_CELL;
+            const int a = std::abs(c[0] - m[0]), b = std::abs(c[D-1] - m[D-1]);
+            const Real v = ya[bx](c, 0);
+            return {a == 1 && b == 1 ? v : 0.0, a + b == 1 ? v : 0.0};
+        });
+        Real s[2] = {amrex::get<0>(r), amrex::get<1>(r)};
+        amrex::ParallelDescriptor::ReduceRealSum(s, 2);
+        const Real q = s[1] != 0.0 ? s[0]/s[1] : 0.0;
+        gc = std::max(Real(0.0), std::min(Real(0.45), q/(1.0 + 2.0*q)));
+        if (std::getenv("ZS_KRYLOV_LOG")) amrex::Print() << "screened: cross weight " << gc << ", " << lev.size() << " levels\n";
+    }
+
+    /// l = the preconditioner of r.
+    void apply(amrex::MultiFab& l, const amrex::MultiFab& r)
+    {
+        BL_PROFILE("zs::ScreenedPC::apply");
+        const int nn = n;
+        {
+            auto o = lev[0].f.arrays();
+            auto a = r.const_arrays();
+            auto hi = ih.const_arrays();
+            const auto A = TiSi;
+            amrex::ParallelFor(lev[0].f, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+            {
+                ZS_CELL;
+                for (int p = 0; p < nn; ++p)
+                {
+                    Real v = 0.0;
+                    for (int q = 0; q < nn; ++q) v += A[p*nn + q]*a[bx](c, q);
+                    o[bx](c, p) = float(v*hi[bx](c, 0));
+                }
+            });
+        }
+        const int N = int(lev.size());
+        for (int i = 0; i + 1 < N; ++i)
+        {
+            first(lev[i], lev[i].v);
+            sweep(lev[i], lev[i].u, lev[i].v);
+            restrict(lev[i], lev[i+1]);
+        }
+        Level& b = lev[N-1];
+        first(b, b.u);
+        for (int s = 0; s < BOTTOM; ++s) { sweep(b, b.v, b.u); sweep(b, b.u, b.v); }
+        for (int i = N - 2; i >= 0; --i)
+        {
+            prolong(lev[i], lev[i+1]);
+            sweep(lev[i], lev[i].v, lev[i].u);
+            sweep(lev[i], lev[i].u, lev[i].v);
+        }
+        auto o = l.arrays();
+        auto a = lev[0].u.const_arrays();
+        const auto A = T;
+        amrex::ParallelFor(l, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+        {
+            ZS_CELL;
+            for (int p = 0; p < nn; ++p)
+            {
+                Real v = 0.0;
+                for (int q = 0; q < nn; ++q) v += A[p*nn + q]*Real(a[bx](c, q));
+                o[bx](c, p) = v;
+            }
+        });
+        amrex::Gpu::streamSynchronize();
+    }
+};
+
 /// l = Binv r: the exact cell blocks as a right preconditioner.
 inline void LinOp::precond(amrex::MultiFab& l, const amrex::MultiFab& r)
 {
@@ -1749,7 +2282,7 @@ inline bool use_hypre()
     static const bool h = []{
         std::string s = "hypre";
         amrex::ParmParse("zs").query("linsolve", s);
-        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(s == "hypre" || s == "gmres", "zs.linsolve: hypre or gmres");
+        AMREX_ALWAYS_ASSERT_WITH_MESSAGE(s == "hypre" || s == "gmres" || s == "screened", "zs.linsolve: hypre, gmres or screened");
         return s == "hypre";
     }();
     return h;
@@ -1780,6 +2313,164 @@ inline int gmres_solve(std::function<Field(Field)> op, const Field& b, Field& x,
     st.t_setup += t1 - t0;
     st.t_solve += synced_second() - t1;
     return gm.getNumIters();
+}
+
+/// Whether zs.linsolve = screened.
+inline bool use_screened()
+{
+    static const bool u = []{ std::string s; amrex::ParmParse("zs").query("linsolve", s); return s == "screened"; }();
+    return u;
+}
+
+/// Flexible GMRES of op(x) = b from x = 0, right-preconditioned by pc (its single precision varies the map per iteration), to the true relative residual tol; the basis is kept in pc between solves.  Returns the iterations.
+/// Ref: Saad 1993, https://doi.org/10.1137/0914028
+struct FGmres
+{
+    std::vector<std::unique_ptr<amrex::MultiFab>> V, Z;
+
+    static amrex::MultiFab& get(std::vector<std::unique_ptr<amrex::MultiFab>>& W, int j, const Mesh& M, int n)
+    {
+        if (int(W.size()) <= j) W.push_back(std::make_unique<amrex::MultiFab>(M.ba, M.dm, n, 0));
+        return *W[j];
+    }
+    /// h_j = V_j . w for j = j0 .. j0 + 3 < m (local sums).
+    static void dots(const std::vector<std::unique_ptr<amrex::MultiFab>>& V, int j0, int m, const amrex::MultiFab& w, int n, Real* h)
+    {
+        amrex::GpuArray<amrex::MultiArray4<Real const>, 4> v;
+        for (int e = 0; e < 4; ++e) v[e] = V[std::min(j0 + e, m - 1)]->const_arrays();
+        auto wa = w.const_arrays();
+        auto r = amrex::ParReduce(amrex::TypeList<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum>{},
+            amrex::TypeList<Real, Real, Real, Real>{}, w, IV(0),
+            [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept -> amrex::GpuTuple<Real, Real, Real, Real>
+        {
+            ZS_CELL;
+            Real s[4] = {};
+            for (int p = 0; p < n; ++p)
+                for (int e = 0; e < 4; ++e) s[e] += v[e][bx](c, p)*wa[bx](c, p);
+            return {s[0], s[1], s[2], s[3]};
+        });
+        const Real s[4] = {amrex::get<0>(r), amrex::get<1>(r), amrex::get<2>(r), amrex::get<3>(r)};
+        for (int e = 0; e < 4 && j0 + e < m; ++e) h[j0 + e] = s[e];
+    }
+    /// w += sum_j a_j V_j, j < m.
+    static void axpy(const std::vector<std::unique_ptr<amrex::MultiFab>>& V, int m, const Real* a, Real sign, amrex::MultiFab& w, int n)
+    {
+        for (int j0 = 0; j0 < m; j0 += 4)
+        {
+            amrex::GpuArray<amrex::MultiArray4<Real const>, 4> v;
+            amrex::GpuArray<Real, 4> s{};
+            for (int e = 0; e < 4; ++e)
+            {
+                v[e] = V[std::min(j0 + e, m - 1)]->const_arrays();
+                if (j0 + e < m) s[e] = sign*a[j0 + e];
+            }
+            auto wa = w.arrays();
+            amrex::ParallelFor(w, IV(0), [=] AMREX_GPU_DEVICE (int bx, int i, int j, int k) noexcept
+            {
+                ZS_CELL;
+                for (int p = 0; p < n; ++p)
+                    wa[bx](c, p) += s[0]*v[0][bx](c, p) + s[1]*v[1][bx](c, p) + s[2]*v[2][bx](c, p) + s[3]*v[3][bx](c, p);
+            });
+        }
+        amrex::Gpu::streamSynchronize();
+    }
+
+    int solve(const std::function<Field(Field)>& op, const amrex::MultiFab& b, Field& x, const Mesh& M, ScreenedPC& pc, double tol, int m, int maxit)
+    {
+        BL_PROFILE("zs::FGmres::solve");
+        const int n = b.nComp();
+        auto norm2 = [&](const amrex::MultiFab& v) { return std::sqrt(amrex::MultiFab::Dot(v, 0, v, 0, n, 0)); };
+        auto matvec = [&](const amrex::MultiFab& v, amrex::MultiFab& y)
+        {
+            Field E = cells_of(M, n);
+            amrex::MultiFab::Copy(E[0], v, 0, 0, n, 0);
+            E.ngv = 0;
+            const Field r = op(E);
+            amrex::MultiFab::Copy(y, r[0], 0, 0, n, 0);
+        };
+        const Real target = tol*norm2(b);
+        int its = 0;
+        amrex::MultiFab r(M.ba, M.dm, n, 0);
+        amrex::MultiFab::Copy(r, b, 0, 0, n, 0);
+        Real beta = norm2(r);
+        while (beta > target && its < maxit)
+        {
+            std::vector<std::vector<Real>> H;
+            std::vector<Real> cs, sn, g{beta};
+            amrex::MultiFab::LinComb(get(V, 0, M, n), 1.0/beta, r, 0, 0.0, r, 0, 0, n, 0);
+            int j = 0;
+            while (j < m && std::abs(g[j]) > target && its < maxit)
+            {
+                amrex::MultiFab& z = get(Z, j, M, n);
+                amrex::MultiFab& w = get(V, j + 1, M, n);
+                pc.apply(z, *V[j]);
+                matvec(z, w);
+                std::vector<Real> h(j + 2, 0.0), d(j + 4);
+                for (int pass = 0; pass < 2; ++pass)          // classical Gram-Schmidt, twice
+                {
+                    for (int e = 0; e <= j; e += 4) dots(V, e, j + 1, w, n, d.data());
+                    amrex::ParallelDescriptor::ReduceRealSum(d.data(), j + 1);
+                    axpy(V, j + 1, d.data(), -1.0, w, n);
+                    for (int e = 0; e <= j; ++e) h[e] += d[e];
+                }
+                const Real hn = norm2(w);
+                if (hn > 0.0) w.mult(1.0/hn, 0, n, 0);
+                h[j + 1] = hn;
+                for (int e = 0; e < j; ++e)                    // the earlier rotations
+                {
+                    const Real a = h[e], c = h[e + 1];
+                    h[e] = cs[e]*a + sn[e]*c; h[e + 1] = -sn[e]*a + cs[e]*c;
+                }
+                const Real q = std::hypot(h[j], h[j + 1]);
+                cs.push_back(q > 0.0 ? h[j]/q : 1.0); sn.push_back(q > 0.0 ? h[j + 1]/q : 0.0);
+                h[j] = q;
+                H.push_back(h);
+                g.push_back(-sn[j]*g[j]); g[j] *= cs[j];
+                ++j; ++its;
+                if (hn == 0.0) break;
+            }
+            std::vector<Real> y(j);
+            for (int e = j - 1; e >= 0; --e)
+            {
+                Real s = g[e];
+                for (int q = e + 1; q < j; ++q) s -= H[q][e]*y[q];
+                y[e] = H[e][e] != 0.0 ? s/H[e][e] : 0.0;
+            }
+            axpy(Z, j, y.data(), 1.0, x[0], n);
+            matvec(x[0], r);
+            amrex::MultiFab::LinComb(r, 1.0, b, 0, -1.0, r, 0, 0, n, 0);
+            beta = norm2(r);
+            if (j == 0) break;
+        }
+        return its;
+    }
+};
+
+/// Flexible GMRES on op, preconditioned by the pressure modes' multigrid (ScreenedPC) at the depth h; returns the iterations.
+inline int screened_solve(std::function<Field(Field)> op, const Field& b, Field& x, const Mesh& M, const Field& h)
+{
+    const auto& o = implicit();
+    auto& st = solve_stats();
+    const double t0 = synced_second();
+    static ScreenedPC* pc = nullptr;
+    static FGmres* gm = nullptr;
+    if (pc && (pc->n != b.nq || pc->ba != M.ba || pc->dm != M.dm)) { delete pc; delete gm; pc = nullptr; }
+    if (!pc)
+    {
+        static const bool once = []{ amrex::ExecOnFinalize([]{ delete pc; delete gm; pc = nullptr; gm = nullptr; }); return true; }();
+        amrex::ignore_unused(once);
+        pc = new ScreenedPC();
+        gm = new FGmres();
+        pc->define(M, b.nq);
+        pc->cross(op, M, h);
+    }
+    pc->update(op, M, h);
+    const double t1 = synced_second();
+    const int its = gm->solve(op, b[0], x, M, *pc, o.ls_tol, std::min(o.ls_restart, 30), o.ls_restart*o.ls_maxiter);
+    st.kind = "FGMRES + screened-Poisson multigrid";
+    st.t_setup += t1 - t0;
+    st.t_solve += synced_second() - t1;
+    return its;
 }
 
 #ifdef ZS_HYPRE
@@ -2035,14 +2726,15 @@ inline int hypre_solve(const std::function<Field(Field)>& op, const Field& b, Fi
     HYPRE_BoomerAMGSetStrongThreshold(amg, 0.25);
     HYPRE_BoomerAMGSetNumSweeps(amg, 1);
     HYPRE_BoomerAMGSetRelaxOrder(amg, 0);
-    HYPRE_BoomerAMGSetRelaxType(amg, 6);                // hybrid symmetric Gauss-Seidel
 #ifdef AMREX_USE_GPU
-    // HMIS has no device path in hypre (PMIS is its device coarsening); the smoother is the
-    // CPU's (on the device: triangular solves of the local block), as l1-Jacobi took twice
-    // the iterations (ANALYSIS 55)
+    // HMIS has no device path in hypre (PMIS is its device coarsening).  l1-Jacobi: twice the
+    // iterations of the CPU's Gauss-Seidel, a tenth of its time (on the device Gauss-Seidel is
+    // triangular solves; L2P, 1M cells, 1 GPU: 0.25 s against 2.38 s per solve)
+    HYPRE_BoomerAMGSetRelaxType(amg, 18);               // l1-Jacobi
     HYPRE_BoomerAMGSetCoarsenType(amg, 8);              // PMIS
     HYPRE_BoomerAMGSetKeepTranspose(amg, 1);
 #else
+    HYPRE_BoomerAMGSetRelaxType(amg, 6);                // hybrid symmetric Gauss-Seidel
     HYPRE_BoomerAMGSetCoarsenType(amg, 10);             // HMIS
 #endif
     HYPRE_FlexGMRESSetPrecond(solver, (HYPRE_PtrToSolverFcn) HYPRE_BoomerAMGSolve,
@@ -2103,7 +2795,7 @@ inline int hypre_solve(const std::function<Field(Field)>& op, const Field& b, Fi
 
 /// Solve op(x) = b (restart, iterations and tolerance from implicit()) with hypre (AMG-preconditioned FlexGMRES on the assembled, block-scaled matrix) or amrex::GMRES (cell-block Jacobi), as zs.linsolve says; aborts above the accept gate.
 /// Ref: Saad, Schultz 1986, https://doi.org/10.1137/0907058
-inline Field linsolve_impl(std::function<Field(Field)> op, const Field& b, const Mesh& M)
+inline Field linsolve_impl(std::function<Field(Field)> op, const Field& b, const Mesh& M, const Field* h = nullptr)
 {
     BL_PROFILE("zs::linsolve_impl");
     const auto& o = implicit();
@@ -2114,6 +2806,8 @@ inline Field linsolve_impl(std::function<Field(Field)> op, const Field& b, const
     auto& st = solve_stats();
     double rel = -1.0;
     int its = 0;
+    if (h && use_screened()) its = screened_solve(op, b, x, M, *h);
+    else
 #ifdef ZS_HYPRE
     if (use_hypre()) its = hypre_solve(op, b, x, M, nb, rel);
     else
@@ -2144,6 +2838,13 @@ template<class F>
 Field linsolve(F op, const Field& b)
 {
     return linsolve_impl(std::function<Field(Field)>(op), b, *the_mesh());
+}
+/// The printed linear solve with the depth h for the preconditioner (zs.linsolve = screened).
+template<class F, class H>
+Field linsolve(F op, const Field& b, const H& h)
+{
+    const Field hf(h);
+    return linsolve_impl(std::function<Field(Field)>(op), b, *the_mesh(), &hf);
 }
 
 // ── diffusion ───────────────────────────────────────────────────────────────
